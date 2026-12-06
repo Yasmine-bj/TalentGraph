@@ -30,6 +30,7 @@ import json             # lire / écrire du JSON (format des réponses et du cac
 import os               # os.environ : les variables d'environnement (nos clés)
 import time             # time.sleep : faire une pause entre deux appels
 import unicodedata      # retirer les accents (comparaison des noms de régions)
+from collections.abc import Callable  # type "fonction" (paramètre should_continue, M9)
 from pathlib import Path  # manipuler des chemins de fichiers, quel que soit l'OS
 
 import requests         # bibliothèque de référence pour les requêtes HTTP
@@ -79,6 +80,20 @@ RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 #   / "seed" / "raw" / ...  -> l'opérateur / assemble des morceaux de chemin
 # Ce dossier est dans .gitignore : les réponses brutes ne vont pas sur GitHub.
 CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "seed" / "raw" / "adzuna"
+
+# COMPTEUR D'APPELS (M9) : nombre de requêtes réellement envoyées à Adzuna
+# depuis le lancement du programme. Le rafraîchissement quotidien (refresh.py)
+# s'en sert pour respecter le QUOTA de l'abonnement et pour remplir la colonne
+# api_calls du journal (ingestion_runs).
+# On compte chaque requête qui a ATTEINT Adzuna, y compris un essai refusé
+# (ex. 429) : par prudence, on suppose qu'Adzuna le décompte aussi.
+# Une page relue depuis le cache ne compte pas (aucune requête envoyée).
+_api_calls = 0
+
+
+def api_calls_made() -> int:
+    """Nombre d'appels envoyés à Adzuna depuis le lancement du programme."""
+    return _api_calls
 
 
 # ---------------------------------------------------------------------------
@@ -132,9 +147,13 @@ def _get_with_retry(url: str, params: dict) -> requests.Response:
     # enumerate(...) donne (numéro, valeur) : 0, 1, 2... puis None à la fin.
     # [*RETRY_WAITS, None] : la liste des attentes suivie de None,
     # qui signifie "plus d'attente possible : c'était le dernier essai".
+    # "global" : on modifie la variable _api_calls du MODULE (définie en haut du
+    # fichier), et non une nouvelle variable locale à cette fonction.
+    global _api_calls
     for attempt, wait in enumerate([*RETRY_WAITS, None], start=1):
         try:
             response = _safe_get(url, params)
+            _api_calls += 1  # la requête a atteint Adzuna : un appel consommé (M9)
             if response.status_code not in RETRYABLE_STATUS:
                 return response  # succès ou erreur définitive
             problem = f"HTTP {response.status_code}"
@@ -158,6 +177,7 @@ def fetch_page(
     page: int,
     country: str = "fr",
     extra_params: dict | None = None,
+    use_cache: bool = True,
 ) -> list[dict]:
     """Récupère UNE page de résultats bruts (format Adzuna), depuis le cache si possible.
 
@@ -170,6 +190,11 @@ def fetch_page(
             {"title_only": "alternance"} : le mot doit être dans le TITRE ;
             {"category": "it-jobs"}      : uniquement la catégorie informatique ;
             {"max_days_old": 30}         : offres de moins de 30 jours.
+        use_cache : True (défaut) = relire la page si elle est déjà en cache,
+            et l'y enregistrer après un appel. False (M9, rafraîchissement
+            quotidien) = TOUJOURS appeler l'API, sans lire ni écrire le cache :
+            la page 1 de "data engineer" change chaque jour, la relire depuis
+            le cache renverrait les offres de la veille.
 
     Renvoie :
         une liste de dictionnaires, chacun étant une offre au format Adzuna.
@@ -200,7 +225,8 @@ def fetch_page(
     cache_file = CACHE_DIR / f"{safe_name}.json"
 
     # --- Cas 1 : la page est déjà en cache -> on la relit, AUCUN appel consommé ---
-    if cache_file.exists():
+    #     (seulement si use_cache est vrai : pas en rafraîchissement quotidien)
+    if use_cache and cache_file.exists():
         print(f"(cache) {cache_file.name}")
         # read_text lit le fichier ; json.loads transforme le texte JSON
         # en objets Python (listes, dictionnaires).
@@ -250,7 +276,8 @@ def fetch_page(
     # json.dumps fait l'inverse de json.loads (objets Python -> texte JSON).
     #   ensure_ascii=False : garde les accents lisibles (é au lieu de é)
     #   indent=2           : met en forme le fichier pour qu'il soit lisible
-    cache_file.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    if use_cache:
+        cache_file.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"(API) {cache_file.name} : {len(results)} offres, appel consommé")
     # Pause APRÈS un vrai appel seulement, pour respecter la limite de débit.
     # Une page relue depuis le cache (cas 1) ne fait pas de pause : une relance
@@ -465,6 +492,8 @@ def fetch_offers(
     location: str | None,
     max_pages: int = 1,
     extra_params: dict | None = None,
+    use_cache: bool = True,
+    should_continue: Callable[[list[JobOffer]], bool] | None = None,
 ) -> list[JobOffer]:
     """Récupère jusqu'à max_pages pages et renvoie la liste des JobOffer.
 
@@ -473,7 +502,19 @@ def fetch_offers(
 
     Nombre d'offres  = 50 x nombre de pages (au maximum)
     Nombre d'appels  = nombre de pages qui ne sont pas déjà en cache
-    Arrêt anticipé   : dès qu'une page est vide ou incomplète (< 50 offres)
+    Arrêt anticipé   : dès qu'une page est vide ou incomplète (< 50 offres),
+                       ou dès que should_continue répond False (M9).
+
+    Paramètres ajoutés au M9 (facultatifs : fetch_offers.py ne change pas) :
+        use_cache : transmis à fetch_page (False = toujours appeler l'API).
+        should_continue : une FONCTION, appelée après chaque page avec les
+            offres de cette page. Si elle renvoie False, on ne demande pas la
+            page suivante. refresh.py s'en sert pour :
+              - l'arrêt anticipé : "toutes les offres de cette page sont déjà
+                en base" -> les pages suivantes (plus anciennes) aussi ;
+              - le quota : "le budget d'appels du jour est épuisé".
+            Ce fichier ne connaît ni la base ni le budget : c'est l'appelant
+            qui décide, grâce à cette fonction qu'il nous passe.
     """
     # Annotation : offers est une liste de JobOffer, vide au départ.
     offers: list[JobOffer] = []
@@ -492,7 +533,9 @@ def fetch_offers(
     # range(1, max_pages + 1) produit 1, 2, ..., max_pages
     # (le +1 car range s'arrête AVANT la borne de fin ; Adzuna commence à la page 1).
     for page in range(1, max_pages + 1):
-        raw_results = fetch_page(keywords, location, page, extra_params=extra_params)
+        raw_results = fetch_page(
+            keywords, location, page, extra_params=extra_params, use_cache=use_cache
+        )
         print(f"Page {page} : {len(raw_results)} offres")
 
         # Une page vide signifie qu'il n'y a plus de résultats : inutile
@@ -501,10 +544,16 @@ def fetch_offers(
             break
 
         # On convertit chaque offre brute en JobOffer et on les ajoute à la liste.
-        #   to_job_offer(r) for r in raw_results  -> un GÉNÉRATEUR : applique
-        #   to_job_offer à chaque offre, une par une.
+        #   [to_job_offer(r) for r in raw_results] -> une COMPRÉHENSION DE LISTE :
+        #   applique to_job_offer à chaque offre (M9 : on garde la liste de la
+        #   page dans page_offers, pour la passer à should_continue).
         #   .extend(...) ajoute tous ces éléments à la fin de la liste.
-        offers.extend(to_job_offer(r, search_keywords=search_label) for r in raw_results)
+        page_offers = [to_job_offer(r, search_keywords=search_label) for r in raw_results]
+        offers.extend(page_offers)
+
+        # M9 : l'appelant veut-il la page suivante ? (arrêt anticipé, quota)
+        if should_continue is not None and not should_continue(page_offers):
+            break
 
         # Une page INCOMPLÈTE (moins de RESULTS_PER_PAGE offres) est forcément
         # la dernière : Adzuna remplit chaque page au maximum avant de passer
