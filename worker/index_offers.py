@@ -93,6 +93,15 @@ WHERE status = 'active'
 ORDER BY id
 """
 
+# M9 : la même lecture, mais seulement pour certaines offres (indexation
+# incrémentale). id = ANY(%(ids)s) : "id fait partie de cette liste" ; psycopg
+# transforme la liste Python en tableau PostgreSQL.
+# On garde "status = 'active'" : une offre expirée n'est jamais (ré)indexée.
+SELECT_BY_IDS_SQL = SELECT_SQL.replace(
+    "WHERE status = 'active'",
+    "WHERE status = 'active' AND id = ANY(%(ids)s)",
+)
+
 
 # ---------------------------------------------------------------------------
 # 1. CONNEXION À ELASTICSEARCH
@@ -260,6 +269,63 @@ def build_actions(rows: list[dict], vectors: list[list[float]]):
 # ---------------------------------------------------------------------------
 # 5. LE PROGRAMME PRINCIPAL
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# INDEXATION INCRÉMENTALE (M9) : ne traiter que ce qui a changé
+# ---------------------------------------------------------------------------
+# main() (plus bas) RECONSTRUIT tout l'index : il recalcule les embeddings de
+# TOUTES les offres actives (plusieurs minutes). Chaque nuit, seules quelques
+# centaines d'offres changent : refresh.py utilise donc ces trois fonctions,
+# qui travaillent sur une LISTE d'identifiants, sans recréer l'index.
+# main() reste la roue de secours (reconstruction complète).
+
+def ensure_index(es: Elasticsearch) -> None:
+    """Crée l'index s'il n'existe pas encore (sans toucher à un index existant)."""
+    if not es.indices.exists(index=INDEX_NAME):
+        recreate_index(es)
+
+
+def index_offers_by_id(es: Elasticsearch, ids: list[int]) -> int:
+    """Calcule les embeddings des offres données et les (ré)indexe. Renvoie leur nombre.
+
+    Un document envoyé avec un _id qui existe déjà REMPLACE l'ancien : une
+    offre mise à jour n'est donc jamais en double (c'est l'"upsert" côté
+    Elasticsearch). Les offres expirées sont ignorées (voir SELECT_BY_IDS_SQL).
+    """
+    if not ids:
+        return 0
+    with connect() as conn, conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(SELECT_BY_IDS_SQL, {"ids": ids})
+        rows = cur.fetchall()
+    if not rows:
+        return 0
+    print(f"Calcul des embeddings de {len(rows)} offres (indexation incrémentale)...")
+    vectors = embed_passages([offer_text(row) for row in rows])
+    success, errors = helpers.bulk(
+        es, build_actions(rows, vectors), chunk_size=BULK_CHUNK_SIZE, raise_on_error=False,
+    )
+    if errors:
+        raise RuntimeError(f"Indexation incrémentale : {len(errors)} documents refusés")
+    return success
+
+
+def delete_from_index(es: Elasticsearch, ids: list[int]) -> int:
+    """Retire des offres de l'index (ex. offres expirées). Renvoie le nombre retiré.
+
+    "_op_type": "delete" : l'action _bulk SUPPRIME le document au lieu de
+    l'enregistrer. Un document déjà absent (404) n'est pas une erreur grave :
+    on veut seulement qu'il ne soit plus dans l'index.
+    """
+    if not ids:
+        return 0
+    actions = ({"_op_type": "delete", "_index": INDEX_NAME, "_id": offer_id} for offer_id in ids)
+    success, errors = helpers.bulk(es, actions, chunk_size=BULK_CHUNK_SIZE, raise_on_error=False)
+    # On ne garde que les VRAIES erreurs (pas les 404 "document introuvable").
+    real_errors = [e for e in errors if e.get("delete", {}).get("status") != 404]
+    if real_errors:
+        raise RuntimeError(f"Suppression dans l'index : {len(real_errors)} erreurs")
+    return success
+
 
 def main() -> None:
     """Reconstruit l'index offers à partir de PostgreSQL."""

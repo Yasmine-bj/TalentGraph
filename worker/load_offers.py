@@ -6,6 +6,12 @@ RÔLE :
     et les enregistrer dans la table "offers" de PostgreSQL.
     Chaque exécution est notée dans la table "ingestion_runs" (le journal).
 
+    M9 : ses briques sont aussi utilisées par le rafraîchissement quotidien
+    (refresh.py), qui les IMPORTE au lieu de les réécrire :
+      - upsert_offers() : enregistre une liste d'offres et dit lesquelles
+                          étaient NOUVELLES et lesquelles étaient DÉJÀ connues ;
+      - start_run() / finish_run() : ouvrent et ferment une ligne du journal.
+
     Collecte et chargement sont SÉPARÉS (voir docs/decisions.md, D10) :
       - fetch_offers.py : Adzuna -> fichier JSON   (chez nous, avec la clé API)
       - load_offers.py  : fichier JSON -> base     (partout, SANS clé API)
@@ -139,7 +145,17 @@ ON CONFLICT (source, source_id) DO UPDATE SET
     published_at    = EXCLUDED.published_at,
     raw             = EXCLUDED.raw,
     last_seen_at    = now()
+RETURNING id, (xmax = 0) AS inserted
 """
+# RETURNING (ajout M9) : pour CHAQUE offre, PostgreSQL renvoie :
+#   - id       : son identifiant dans la table ;
+#   - inserted : True si la ligne vient d'être CRÉÉE, False si elle a été
+#                MISE À JOUR (l'offre existait déjà).
+# Astuce : xmax est une colonne CACHÉE que PostgreSQL ajoute à chaque ligne.
+# Elle vaut 0 pour une ligne qui vient d'être insérée, et autre chose pour une
+# ligne modifiée par un UPDATE. Ainsi, on sait offre par offre ce qui s'est
+# passé, sans requête supplémentaire (refresh.py s'en sert pour n'indexer
+# dans Elasticsearch que ce qui a changé).
 
 # Journal : début d'une exécution. RETURNING id renvoie l'identifiant créé,
 # pour pouvoir mettre à jour CETTE ligne à la fin.
@@ -157,9 +173,14 @@ UPDATE ingestion_runs SET
     offers_received = %(received)s,
     offers_inserted = %(inserted)s,
     offers_updated  = %(updated)s,
+    offers_expired  = %(expired)s,
+    api_calls       = %(api_calls)s,
     error_message   = %(error)s
 WHERE id = %(run_id)s
 """
+# M9 : on remplit aussi offers_expired (offres passées à 'expired') et
+# api_calls (appels Adzuna consommés, NULL pour un chargement depuis un
+# fichier). Ces colonnes existaient depuis M2 mais n'étaient pas encore remplies.
 
 
 # ---------------------------------------------------------------------------
@@ -192,7 +213,68 @@ def count_offers(cur: psycopg.Cursor) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 4. LE CHARGEMENT
+# 4. LES BRIQUES RÉUTILISABLES (M9) : journal + upsert
+# ---------------------------------------------------------------------------
+# Avant M9, tout ce code était écrit DANS load(). On l'a sorti en petites
+# fonctions pour que refresh.py (le rafraîchissement quotidien) les réutilise :
+# un seul endroit à corriger si la table change.
+
+def start_run(cur: psycopg.Cursor, source: str, params: dict) -> int:
+    """Ouvre une ligne du journal (status 'running') et renvoie son identifiant.
+
+    À appeler HORS transaction (autocommit) : même si la suite échoue, la
+    ligne reste dans la base et dira pourquoi (voir finish_run).
+    """
+    cur.execute(START_RUN_SQL, {"source": source, "params": Jsonb(params)})
+    return cur.fetchone()[0]   # fetchone() renvoie un tuple, ex. (12,)
+
+
+def finish_run(
+    cur: psycopg.Cursor,
+    run_id: int,
+    *,                        # "*" : les paramètres suivants s'écrivent avec leur nom
+    status: str,              # 'success' ou 'failed'
+    received: int,
+    inserted: int = 0,
+    updated: int = 0,
+    expired: int = 0,
+    api_calls: int | None = None,
+    error: str | None = None,
+) -> None:
+    """Ferme la ligne du journal : statut, compteurs et message d'erreur éventuel."""
+    cur.execute(FINISH_RUN_SQL, {
+        "run_id": run_id, "status": status, "received": received,
+        "inserted": inserted, "updated": updated, "expired": expired,
+        "api_calls": api_calls, "error": error,
+    })
+
+
+def upsert_offers(cur: psycopg.Cursor, rows: list[dict]) -> tuple[list[int], list[int]]:
+    """Enregistre les offres (UPSERT) et renvoie (ids insérés, ids mis à jour).
+
+    rows : lignes au format offer_to_row().
+    executemany(..., returning=True) : exécute la requête pour chaque ligne,
+    en lot, ET garde le résultat de chaque RETURNING. psycopg range ces
+    résultats l'un derrière l'autre : fetchone() lit celui de la ligne en
+    cours, nextset() passe à la ligne suivante (False quand c'est fini).
+    """
+    inserted_ids: list[int] = []
+    updated_ids: list[int] = []
+    if not rows:                       # rien à enregistrer
+        return inserted_ids, updated_ids
+
+    cur.executemany(UPSERT_SQL, rows, returning=True)
+    while True:
+        offer_id, was_inserted = cur.fetchone()
+        # On range l'identifiant dans la bonne liste selon ce qui s'est passé.
+        (inserted_ids if was_inserted else updated_ids).append(offer_id)
+        if not cur.nextset():          # plus de résultat : toutes les lignes sont lues
+            break
+    return inserted_ids, updated_ids
+
+
+# ---------------------------------------------------------------------------
+# 5. LE CHARGEMENT D'UN FICHIER
 # ---------------------------------------------------------------------------
 
 def load(path: Path) -> None:
@@ -214,10 +296,8 @@ def load(path: Path) -> None:
 
         # 1) Journal : on note le début, HORS transaction (autocommit) :
         #    même si le chargement échoue, cette ligne reste et dira pourquoi.
-        #cur execute la requête START_RUN_SQL avec les paramètres source et params.
-        cur.execute(START_RUN_SQL, {"source": source_label, "params": Jsonb({"file": path.name})}) #source: lue dans les données (ex. "adzuna"), params: dictionnaire avec le nom du fichier.
-        #fetchone() renvoie la première ligne du résultat, ici un tuple (1,).
-        run_id = cur.fetchone()[0] #run_id est le premier élément du tuple renvoyé par fetchone().
+        #    params : on note le nom du fichier chargé.
+        run_id = start_run(cur, source_label, {"file": path.name})
 
         try: #try catch pour gérer les erreurs.
             # 2) TRANSACTION : tout ce bloc est "tout ou rien".
@@ -225,27 +305,21 @@ def load(path: Path) -> None:
             #    - une erreur (même à la 5 000e offre) : ROLLBACK, AUCUNE offre n'est
             #      enregistrée. La base n'est jamais à moitié remplie.
             with conn.transaction():
-                # Combien d'insertions / de mises à jour ? Un UPSERT ne le dit pas
-                # directement. Astuce : compter les lignes AVANT et APRÈS.
-                #   insérées     = après - avant   (les seules nouvelles lignes)
-                #   mises à jour = reçues - insérées
-                # Fiable ici car un seul chargement tourne à la fois.
-                before = count_offers(cur)
-                # executemany : exécute la même requête pour chaque ligne de "rows",
-                # en les envoyant en lot (beaucoup plus rapide qu'une boucle de execute).
-                cur.executemany(UPSERT_SQL, rows)
-                after = count_offers(cur)
+                # M9 : upsert_offers dit directement, offre par offre, ce qui a
+                # été inséré ou mis à jour (RETURNING ... xmax = 0). Avant, on
+                # comptait les lignes AVANT et APRÈS, ce qui ne donnait que des
+                # totaux, et n'était fiable qu'avec un seul chargement à la fois.
+                inserted_ids, updated_ids = upsert_offers(cur, rows)
 
-            inserted = after - before
-            updated = len(rows) - inserted
+            inserted = len(inserted_ids)
+            updated = len(updated_ids)
+            total = count_offers(cur)
 
             # 3) Journal : succès et compteurs.
-            cur.execute(FINISH_RUN_SQL, {
-                "run_id": run_id, "status": "success", "received": len(rows),
-                "inserted": inserted, "updated": updated, "error": None,
-            })
+            finish_run(cur, run_id, status="success", received=len(rows),
+                       inserted=inserted, updated=updated)
             print(f"Insérées : {inserted} | mises à jour : {updated} | "
-                  f"total en base : {after} (journal : ingestion_runs.id = {run_id})")
+                  f"total en base : {total} (journal : ingestion_runs.id = {run_id})")
 
         except BaseException as error:
             # 4) Échec : la transaction a déjà été annulée (ROLLBACK).
@@ -260,10 +334,7 @@ def load(path: Path) -> None:
             #    "CheckViolation"...), utile car str(error) est vide pour un Ctrl+C.
             message = f"{type(error).__name__}: {error}"[:1000]
             try:
-                cur.execute(FINISH_RUN_SQL, {
-                    "run_id": run_id, "status": "failed", "received": len(rows),
-                    "inserted": 0, "updated": 0, "error": message,
-                })
+                finish_run(cur, run_id, status="failed", received=len(rows), error=message)
             except Exception as journal_error:
                 # La mise à jour du journal peut elle-même échouer (ex. connexion
                 # coupée). On le signale SANS lever d'erreur ici : sinon cette
