@@ -23,7 +23,7 @@ const SECTION_TITLE_SIZE = 'clamp(32px, 4vw, 44px)'
 
 // Les chiffres sous le titre principal.
 const STATS = [
-  { value: '20 000+', label: 'offres réelles chaque jour' },
+  { value: '20 000+', label: 'offres réelles mises à jour chaque nuit' },
   { value: '19', label: 'régions couvertes' },
   { value: 'CDI → stage', label: 'tous les contrats' },
 ]
