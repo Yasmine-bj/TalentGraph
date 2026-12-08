@@ -83,6 +83,14 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
       ES_URL: http://elasticsearch:9200
+      # Adzuna (M9) : clés et budget pour le rafraîchissement quotidien
+      # (refresh.py, lancé chaque nuit par le cron du serveur dans CE conteneur).
+      # ":-" = valeur vide si la variable manque dans .env : le démarrage normal
+      # (bootstrap.py) n'en a pas besoin, il ne doit donc pas échouer sans elles.
+      # Les VRAIES valeurs sont dans ~/talentgraph/.env, sur le serveur seulement.
+      ADZUNA_APP_ID: ${ADZUNA_APP_ID:-}
+      ADZUNA_APP_KEY: ${ADZUNA_APP_KEY:-}
+      ADZUNA_DAILY_BUDGET: ${ADZUNA_DAILY_BUDGET:-450}   # marge sous les 500/jour du plan
     volumes:
       - hf_cache:/root/.cache/huggingface   # modèle d'embeddings, téléchargé une fois
     depends_on:
